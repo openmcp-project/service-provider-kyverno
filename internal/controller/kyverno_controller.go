@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/fluxcd/pkg/apis/meta"
@@ -70,6 +71,21 @@ const (
 	requestSuffixMCP = "mcp"
 	// helmReleaseMaxFailures is the maximum number of consecutive failures from the HelmRelease conditions before the controller stops retrying and surfaces the failure in the Kyverno resource status.
 	helmReleaseMaxFailures = 5
+	// progressCheckInterval is how long to wait before checking the HelmRelease again while it is not ready.
+	// Status changes of the HelmRelease don't trigger a reconcile. The runtime's own requeue is
+	// ProviderConfig.PollInterval() today and becomes ~30m with openmcp-project/opencontrolplane-runtime#90.
+	progressCheckInterval = 10 * time.Second
+	// requeueAfterHelmReleaseFailure is how long to wait before checking a failed HelmRelease again, so that the
+	// helmReleaseMaxFailures attempts are spread over a few minutes and Flux has time to retry in between.
+	requeueAfterHelmReleaseFailure = time.Minute
+	// failedCheckInterval replaces progressCheckInterval once Flux has failed without stalling (Ready=False) on
+	// something that isn't counted by the helmReleaseMaxFailures breaker: the OCIRepository for its current
+	// generation (e.g. a missing chart tag or a pull-secret error), and the HelmRelease before it has attempted
+	// the current chart (e.g. invalid values or an unusable target-cluster kubeconfig). Flux keeps retrying those
+	// with backoff but can't fix them by itself, so polling every 10s only adds load. 30s mirrors
+	// helm-controller's --requeue-dependency. Failures on the current chart go through the breaker, which waits
+	// requeueAfterHelmReleaseFailure (1m) to spread and cap its attempts.
+	failedCheckInterval = 30 * time.Second
 )
 
 // clusterAccessName is the name of the access object containing the kubeconfig for the mcp target cluster.
@@ -174,16 +190,50 @@ func (r *KyvernoReconciler) reconcileHelmReleaseStatus(ctx context.Context, svco
 	}, hr); err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to get HelmRelease: %w", err)
 	}
-
-	for _, cond := range hr.Status.Conditions {
-		if cond.Type != "Ready" {
-			continue
+	ociRepo, err := r.getOCIRepository(ctx, tenantNamespace)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if ociRepo != nil {
+		if res, waiting := applyOCIRepositoryStatus(svcobj, ociRepo); waiting {
+			return res, nil
 		}
-		return r.applyHelmReleaseCondition(svcobj, cond)
 	}
 
-	serviceprovider.StatusProgressing(svcobj, "Waiting", "HelmRelease not yet processed by Flux")
-	return ctrl.Result{}, nil
+	cond := apimeta.FindStatusCondition(hr.Status.Conditions, meta.ReadyCondition)
+	if cond == nil {
+		serviceprovider.StatusProgressing(svcobj, "Waiting", "HelmRelease not yet processed by Flux")
+		return ctrl.Result{RequeueAfter: progressCheckInterval}, nil
+	}
+	return r.reconcileReadyCondition(svcobj, hr, ociRepo, *cond)
+}
+
+// reconcileReadyCondition maps the HelmRelease's Ready condition onto the Kyverno status, accounting for Flux's
+// generation stamping and the chart-version catch-up before delegating to applyHelmReleaseCondition.
+func (r *KyvernoReconciler) reconcileReadyCondition(svcobj *apiv1alpha1.Kyverno, hr *helmv2.HelmRelease, ociRepo *sourcev1.OCIRepository, cond metav1.Condition) (ctrl.Result, error) {
+	// Flux stamps the generation it reconciled on each condition. A Ready condition of an older
+	// generation belongs to the previous spec, so neither count it as a failure nor report Ready.
+	if cond.ObservedGeneration != hr.Generation {
+		serviceprovider.StatusProgressing(svcobj, "Waiting", "Waiting for Flux to reconcile the latest HelmRelease changes")
+		return ctrl.Result{RequeueAfter: progressCheckInterval}, nil
+	}
+	if !attemptedCurrentChart(hr, ociRepo) {
+		// The Ready condition belongs to the previous chart, so neither count it as a failure nor report Ready.
+		// helm-controller can fail before it attempts the current chart (e.g. invalid values) and then keeps the
+		// previous revision, so surface its error instead of hiding it. Such a failure never reaches the breaker
+		// (e.g. a RESTClientError on the first install, a ValuesError after a chart bump), so back off for it.
+		// Ready=True or Unknown means Flux is about to attempt, or is attempting, the current chart.
+		msg := "Waiting for Flux to apply the current chart"
+		if cond.Status == metav1.ConditionFalse && cond.Message != "" {
+			msg += ": " + cond.Message
+		}
+		serviceprovider.StatusProgressing(svcobj, "Waiting", msg)
+		if cond.Status == metav1.ConditionFalse {
+			return ctrl.Result{RequeueAfter: failedCheckInterval}, nil
+		}
+		return ctrl.Result{RequeueAfter: progressCheckInterval}, nil
+	}
+	return r.applyHelmReleaseCondition(svcobj, cond)
 }
 
 // applyHelmReleaseCondition maps a HelmRelease Ready condition onto the Kyverno status.
@@ -197,8 +247,84 @@ func (r *KyvernoReconciler) applyHelmReleaseCondition(svcobj *apiv1alpha1.Kyvern
 		return r.handleHelmReleaseFailure(svcobj, cond.Message)
 	default: // ConditionUnknown — still progressing
 		serviceprovider.StatusProgressing(svcobj, cond.Reason, cond.Message)
-		return ctrl.Result{}, nil
+		return ctrl.Result{RequeueAfter: progressCheckInterval}, nil
 	}
+}
+
+// getOCIRepository returns the OCIRepository the HelmRelease installs from, or nil if it doesn't exist.
+func (r *KyvernoReconciler) getOCIRepository(ctx context.Context, tenantNamespace string) (*sourcev1.OCIRepository, error) {
+	ociRepo := &sourcev1.OCIRepository{}
+	if err := r.PlatformCluster.Client().Get(ctx, client.ObjectKey{
+		Name:      OCIRepositoryName,
+		Namespace: tenantNamespace,
+	}, ociRepo); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to get OCIRepository: %w", err)
+	}
+	return ociRepo, nil
+}
+
+// applyOCIRepositoryStatus maps the OCIRepository's state onto the Kyverno status and reports whether to stop
+// there. Its artifact belongs to the previous spec until source-controller has reconciled the current
+// generation, e.g. right after a version change in the same reconcile that set the new tag, so the
+// HelmRelease's state only counts once the OCIRepository is ready for its current generation. None of this
+// touches the HelmRelease failure count.
+func applyOCIRepositoryStatus(svcobj *apiv1alpha1.Kyverno, ociRepo *sourcev1.OCIRepository) (ctrl.Result, bool) {
+	ready := apimeta.FindStatusCondition(ociRepo.Status.Conditions, meta.ReadyCondition)
+	switch {
+	case ready == nil || ready.ObservedGeneration != ociRepo.Generation:
+		serviceprovider.StatusProgressing(svcobj, "Waiting", "Waiting for Flux to fetch the current chart")
+		return ctrl.Result{RequeueAfter: progressCheckInterval}, true
+	case ready.Status == metav1.ConditionTrue:
+		return ctrl.Result{}, false
+	case apimeta.IsStatusConditionTrue(ociRepo.Status.Conditions, meta.StalledCondition):
+		// Flux stopped retrying, polling won't change anything.
+		internalstatus.Failed(svcobj, fmt.Sprintf("OCIRepository stalled: %s", ready.Message))
+		return ctrl.Result{}, true
+	default:
+		// Ready=False or Unknown for the current generation, not stalled. Only Unknown means Flux is busy.
+		// Reconciling=True can't tell busy from failed: source-controller keeps it after a failed reconcile
+		// until one succeeds. Ready=False waits for a fix or for Flux's next retry, so back off.
+		serviceprovider.StatusProgressing(svcobj, ready.Reason, ready.Message)
+		if ready.Status == metav1.ConditionUnknown {
+			return ctrl.Result{RequeueAfter: progressCheckInterval}, true
+		}
+		return ctrl.Result{RequeueAfter: failedCheckInterval}, true
+	}
+}
+
+// attemptedCurrentChart reports whether the HelmRelease's conditions belong to the OCIRepository's current
+// artifact. The chart version is set on the OCIRepository, so a version change doesn't change the
+// HelmRelease's generation, and its Ready condition can still belong to the previous chart. helm-controller
+// records the artifact revision it last attempted to install or upgrade (see attemptedArtifact). Without an
+// OCIRepository or artifact there is nothing newer to catch up to, so the HelmRelease's own verdict stands.
+func attemptedCurrentChart(hr *helmv2.HelmRelease, ociRepo *sourcev1.OCIRepository) bool {
+	if ociRepo == nil || ociRepo.Status.Artifact == nil {
+		return true
+	}
+	// An empty digest with Stalled=True is a stall before any attempt (e.g. an invalid CEL expression), which belongs to the current spec.
+	if hr.Status.LastAttemptedRevisionDigest == "" && apimeta.IsStatusConditionTrue(hr.Status.Conditions, meta.StalledCondition) {
+		return true
+	}
+	return attemptedArtifact(hr.Status.LastAttemptedRevisionDigest, ociRepo.Status.Artifact.Revision)
+}
+
+// attemptedArtifact reports whether a HelmRelease's lastAttemptedRevisionDigest refers to the OCIRepository
+// artifact revision. helm-controller records only the digest part of "<tag>@<digest>" for a semver tag and the
+// whole revision for any other tag (mutateChartWithSourceRevision).
+func attemptedArtifact(lastAttemptedRevisionDigest, revision string) bool {
+	return lastAttemptedRevisionDigest == revision || lastAttemptedRevisionDigest == artifactDigest(revision)
+}
+
+// artifactDigest returns the digest part of an OCIRepository artifact revision, which is either
+// "<tag>@<digest>" or "<digest>".
+func artifactDigest(revision string) string {
+	if _, digest, found := strings.Cut(revision, "@"); found {
+		return digest
+	}
+	return revision
 }
 
 // handleHelmReleaseFailure increments the failure counter.
@@ -215,7 +341,7 @@ func (r *KyvernoReconciler) handleHelmReleaseFailure(svcobj *apiv1alpha1.Kyverno
 		"HelmRelease failed (attempt %d/%d): %s",
 		svcobj.Status.HelmReleaseFailureCount, helmReleaseMaxFailures, message,
 	))
-	return ctrl.Result{}, nil
+	return ctrl.Result{RequeueAfter: requeueAfterHelmReleaseFailure}, nil
 }
 
 // Delete is called in reconciliation when the Kyverno resource is marked for deletion
